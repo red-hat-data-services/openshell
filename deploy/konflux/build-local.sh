@@ -194,9 +194,11 @@ build_image() {
         "${REPO_ROOT}"
 
     echo "=== ${component} built successfully ==="
-    # The sandbox runtime image is ubi-micro without crypto-policies.
-    # openclaw stays on UBI 9 with DEFAULT:PQ; smoke-test.sh asserts it.
-    if [[ "${component}" != "sandbox" && "${component}" != "openclaw" ]]; then
+    # Sandbox is ubi-minimal-pqc (no update-crypto-policies). OpenClaw is
+    # asserted by smoke-test.sh. Other images still have the binary.
+    if [[ "${component}" == "sandbox" ]]; then
+        test "$(podman run --rm --platform "${PLATFORM}" --user=0 --entrypoint /bin/sh "${image_name}" -c 'cat /etc/crypto-policies/config')" = "DEFAULT:PQ"
+    elif [[ "${component}" != "openclaw" ]]; then
         test "$(podman run --rm --platform "${PLATFORM}" --user=0 --entrypoint /usr/bin/update-crypto-policies "${image_name}" --show)" = "DEFAULT:PQ"
     fi
     if [[ "${component}" == "openclaw" ]]; then
