@@ -83,16 +83,12 @@ RUN VER="${OPENSHELL_VERSION#v}" \
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
-# ubi-minimal-pqc already ships DEFAULT:PQ, so this stage does not install
-# crypto-policies-scripts (and the Python stack it pulls).
-FROM registry.redhat.io/ubi9/ubi-minimal-pqc:9.9@sha256:634691abff4461c902f152940a26d2dccdae6494b97b42cbb6b31ed3d5167b71
+# UBI 10 — RHEL 10 has PQC crypto by default (no ubi-minimal-pqc / crypto-policies step).
+FROM registry.access.redhat.com/ubi10/ubi-minimal@sha256:f0c7b9ae9914fcf183e7c36fc46864903c2d2caf3af327421913ae54b3d29e94 AS runtime
 
 RUN microdnf install -y --nodocs --setopt=install_weak_deps=0 \
         ca-certificates \
     && microdnf clean all
-
-# Fail the build if the PQC base stops shipping DEFAULT:PQ.
-RUN test "$(cat /etc/crypto-policies/config)" = "DEFAULT:PQ"
 
 COPY --from=builder --chmod=0555 \
     /build/target/release/openshell-gateway \
@@ -101,11 +97,11 @@ COPY --from=builder --chmod=0555 \
 LABEL com.redhat.component="odh-openshell-gateway-container" \
       description="gRPC/HTTP control-plane server for OpenShell sandboxed AI agent runtimes" \
       summary="gRPC/HTTP control-plane server for OpenShell sandboxed AI agent runtimes" \
-      name="rhoai/odh-openshell-gateway-rhel9" \
+      name="rhoai/odh-openshell-gateway-rhel10" \
       maintainer="['managed-open-data-hub@redhat.com']" \
       io.openshift.expose-services="8080:http" \
       io.k8s.display-name="odh-openshell-gateway" \
-      io.k8s.description="odh-openshell-gateway" \
+      io.k8s.description="odh-openshell-gateway-rhel10" \
       com.redhat.license_terms="https://www.redhat.com/licenses/Red_Hat_Standard_EULA_20191108.pdf"
 
 USER 1000:1000
