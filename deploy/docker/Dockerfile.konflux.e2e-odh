@@ -84,7 +84,7 @@ RUN uv venv --python python3.11 /opt/odh-e2e-venv && \
         --find-links /cachi2/output/deps/pip -r /tmp/requirements.txt
 RUN PATH=/opt/odh-e2e-venv/bin:$PATH /opt/odh-e2e-venv/bin/python tasks/scripts/generate_python_proto.py
 
-FROM registry.access.redhat.com/ubi9/ubi:9.9-1796086884@sha256:d23de56b875028e6e557a45a635792feecae22f74fe7794dba41198cae0cc16b
+FROM registry.access.redhat.com/ubi9/ubi:9.9-1796766406@sha256:737372cd5a3c4df27e642c932737787c1374241ba616b1dea5277e1a8264f252
 
 ARG OC_VERSION
 ARG HELM_VERSION
