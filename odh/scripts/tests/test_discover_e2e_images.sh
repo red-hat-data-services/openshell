@@ -158,6 +158,11 @@ printf 'phase|%s\n' "$*" >> "${FAKE_OC_WORK_DIR}/calls"
 printf '<testsuite name="fake"><testcase classname="fake" name="%s"/></testsuite>\n' "$2" > "$3"
 exit "${FAKE_PHASE_STATUS:-0}"
 FAKEPHASE
+	cat > "${WORK_DIR}/bin/workspace-managed" <<'FAKEWORKSPACE'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '<testsuite name="fake-workspace-managed"><testcase classname="fake" name="managed"/></testsuite>\n' > "$1"
+FAKEWORKSPACE
 	cat > "${WORK_DIR}/bin/python-e2e" <<'FAKEPYTHON'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -196,6 +201,7 @@ FAKESLEEP
 	export OPENSHELL_BIN="${WORK_DIR}/bin/openshell"
 	export OPENSHELL_E2E_DEPLOY_SCRIPT="${WORK_DIR}/bin/deploy"
 	export OPENSHELL_E2E_PHASE_RUNNER="${WORK_DIR}/bin/phase"
+	export OPENSHELL_E2E_WORKSPACE_MANAGED_RUNNER="${WORK_DIR}/bin/workspace-managed"
 	export OPENSHELL_E2E_PYTHON="${WORK_DIR}/bin/python-e2e"
 }
 
@@ -615,7 +621,7 @@ test_images_exported_across_phases() {
 	deployments="$(grep '^deploy|deploy ' "${WORK_DIR}/calls")"
 	expected="|${GATEWAY_IMAGE}|$(rhoai_sb)|$(rhoai_sv)"
 	[[ "$(printf '%s\n' "${deployments}" | grep -Fc "${expected}")" == 2 ]]
-	[[ -f "${OPENSHELL_E2E_RESULTS_DIR}/e2e-odh-tier2-xunit.xml" ]]
+	[[ -f "${OPENSHELL_E2E_RESULTS_DIR}/agent-ops_xunit.xml" ]]
 }
 run_test "Images are resolved once and exported to both phases" test_images_exported_across_phases
 
@@ -656,8 +662,13 @@ run_test "Deployment disabled rejects multiple gateway modes" test_no_deploy_rej
 test_discovery_failure_prevents_deployment() {
 	setup; setup_rhoai_csv
 	configure_error "$1" Forbidden 99
+	mkdir -p "${OPENSHELL_E2E_RESULTS_DIR}"
+	printf '<testsuites/>\n' > "${OPENSHELL_E2E_RESULTS_DIR}/agent-ops_xunit.xml"
+	printf 'stale HTML\n' > "${OPENSHELL_E2E_RESULTS_DIR}/e2e-odh-smoke.html"
 	run_script 1 "${ENTRYPOINT}" smoke
 	grep -Fq 'image discovery failed' "${WORK_DIR}/stderr"
+	[[ ! -e "${OPENSHELL_E2E_RESULTS_DIR}/agent-ops_xunit.xml" ]]
+	[[ ! -e "${OPENSHELL_E2E_RESULTS_DIR}/e2e-odh-smoke.html" ]]
 	assert_count 0 '^deploy|'
 	assert_count 0 '^phase|'
 	assert_count 0 '^openshell|'

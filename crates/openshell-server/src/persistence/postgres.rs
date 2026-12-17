@@ -514,7 +514,7 @@ impl PostgresStore {
 
         Ok(Self {
             pool,
-            lock_pool,
+            lock_pool: lock_pool.with_role("mutation_lock"),
             lock_usage: Arc::new(LockPoolUsage::new(lock_pool_size)),
             data_lock_slots: Arc::new(Semaphore::new(data_lock_slot_count(max_connections))),
         })
@@ -1024,6 +1024,22 @@ RETURNING resource_version, created_at_ms, updated_at_ms
         let mut tx = self.pool.begin().await.map_err(|e| map_db_error(&e))?;
         for index in atomic_write_order(writes) {
             match &writes[index] {
+                AtomicWrite::CheckVersion {
+                    object_type,
+                    id,
+                    expected_version,
+                } => {
+                    sqlx::query_scalar::<_, i32>(
+                        "SELECT 1 FROM objects WHERE object_type = $1 AND id = $2 AND resource_version = $3 FOR UPDATE",
+                    )
+                    .bind(object_type)
+                    .bind(id)
+                    .bind(i64::try_from(*expected_version).unwrap_or(i64::MAX))
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_error(&e))?
+                    .ok_or(PersistenceError::Conflict { current_resource_version: None })?;
+                }
                 AtomicWrite::Create {
                     object_type,
                     id,
@@ -1447,6 +1463,45 @@ WHERE object_type = $1 AND workspace = $2 AND name = $3
         Ok(row.map(row_to_object_record))
     }
 
+    pub(super) async fn object_stamps(
+        &self,
+        object_type: &str,
+        workspace: &str,
+        names: &[String],
+    ) -> PersistenceResult<std::collections::HashMap<String, super::ObjectStamp>> {
+        let mut stamps = std::collections::HashMap::new();
+        for batch in names.chunks(super::OBJECT_STAMPS_BATCH_SIZE) {
+            let mut query = QueryBuilder::<Postgres>::new(
+                "SELECT name, id, resource_version FROM objects WHERE object_type = ",
+            );
+            query
+                .push_bind(object_type)
+                .push(" AND workspace = ")
+                .push_bind(workspace);
+            query.push(" AND name IN (");
+            let mut separated = query.separated(", ");
+            for name in batch {
+                separated.push_bind(name);
+            }
+            separated.push_unseparated(")");
+            let rows = query
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_db_error(&e))?;
+            for row in rows {
+                stamps.insert(
+                    row.get("name"),
+                    super::ObjectStamp {
+                        id: row.get("id"),
+                        resource_version: row.get::<i64, _>("resource_version").cast_unsigned(),
+                    },
+                );
+            }
+        }
+        Ok(stamps)
+    }
+
     pub async fn delete(&self, object_type: &str, id: &str) -> PersistenceResult<bool> {
         let result = sqlx::query("DELETE FROM objects WHERE object_type = $1 AND id = $2")
             .bind(object_type)
@@ -1642,6 +1697,29 @@ LIMIT $2 OFFSET $3
         Ok(rows.into_iter().map(row_to_object_record).collect())
     }
 
+    pub(super) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let (updated_at_ms, id) = after.map_or((i64::MIN, ""), |(at, id)| (*at, id.as_str()));
+        let rows = sqlx::query(
+            "SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version
+             FROM objects WHERE object_type = 'supervisor_instance_retired'
+               AND updated_at_ms <= $1 AND (updated_at_ms, id) > ($2, $3)
+             ORDER BY updated_at_ms, id LIMIT $4",
+        )
+        .bind(cutoff)
+        .bind(updated_at_ms)
+        .bind(id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| map_db_error(&error))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
     pub async fn list_object_page(
         &self,
         object_type: &str,
@@ -1649,6 +1727,21 @@ LIMIT $2 OFFSET $3
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let mut sql = Self::object_page_query(object_type, query, after, limit)?;
+        let rows = sql
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_db_error(&e))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
+    pub(super) fn object_page_query(
+        object_type: &str,
+        query: ObjectListQuery<'_>,
+        after: Option<&ObjectCursor>,
+        limit: u32,
+    ) -> PersistenceResult<QueryBuilder<Postgres>> {
         use super::parse_label_selector;
 
         let mut sql = QueryBuilder::<Postgres>::new(
@@ -1670,12 +1763,21 @@ LIMIT $2 OFFSET $3
                 workspace,
                 label_selector,
             } => {
-                let labels = serde_json::to_value(parse_label_selector(label_selector)?)
-                    .map_err(|e| PersistenceError::Encode(e.to_string()))?;
-                sql.push(" AND o.workspace = ")
-                    .push_bind(workspace)
-                    .push(" AND o.labels @> ")
-                    .push_bind(labels);
+                let labels = parse_label_selector(label_selector)?;
+                sql.push(" AND o.workspace = ").push_bind(workspace);
+                // Match the sandbox index under generic prepared plans. The
+                // containment predicate below preserves all selector terms.
+                if let Some(sandbox) = labels.get("sandbox") {
+                    sql.push(
+                        " AND jsonb_typeof(o.labels -> 'sandbox') = 'string' \
+                         AND o.labels ->> 'sandbox' = ",
+                    )
+                    .push_bind(sandbox.clone());
+                }
+                sql.push(" AND o.labels @> ").push_bind(
+                    serde_json::to_value(labels)
+                        .map_err(|e| PersistenceError::Encode(e.to_string()))?,
+                );
             }
             ObjectListQuery::AllWorkspacesSelector(label_selector) => {
                 let labels = serde_json::to_value(parse_label_selector(label_selector)?)
@@ -1731,12 +1833,7 @@ LIMIT $2 OFFSET $3
         )
         .push_bind(i64::from(limit));
 
-        let rows = sql
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| map_db_error(&e))?;
-        Ok(rows.into_iter().map(row_to_object_record).collect())
+        Ok(sql)
     }
 
     pub async fn list_with_membership(

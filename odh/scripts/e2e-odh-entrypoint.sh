@@ -6,6 +6,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+results_dir="${OPENSHELL_E2E_RESULTS_DIR:-${ROOT}/results}"
+mkdir -p "${results_dir}"
+results_dir="$(cd "${results_dir}" && pwd)"
+export OPENSHELL_E2E_RESULTS_DIR="${results_dir}"
+merged_report="${results_dir}/agent-ops_xunit.xml"
+rm -f "${merged_report}"
 source "${SCRIPT_DIR}/python-e2e-common.sh"
 export OPENSHELL_BIN="${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}"
 
@@ -182,18 +188,23 @@ discover_e2e_images() {
 	printf '%s' "${resolved}"
 }
 
-PLAN_RESOLVER="${ROOT}/e2e/rust/tests/odh/tier_plan.py"
-TIERS_FILE="${ROOT}/e2e/rust/tests/odh/tiers.toml"
+PLAN_RESOLVER="${ROOT}/odh/e2e/tier_plan.py"
+TIERS_FILE="${ROOT}/odh/e2e/tiers.toml"
 DEPLOY_SCRIPT="${OPENSHELL_E2E_DEPLOY_SCRIPT:-${SCRIPT_DIR}/openshell-deploy-from-quay.sh}"
-TEST_SCRIPT="${OPENSHELL_E2E_PHASE_RUNNER:-${ROOT}/e2e/rust/tests/odh/run-odh-test-tier.sh}"
+TEST_SCRIPT="${OPENSHELL_E2E_PHASE_RUNNER:-${ROOT}/odh/scripts/run-odh-test-tier.sh}"
+WORKSPACE_MANAGED_TEST_SCRIPT="${OPENSHELL_E2E_WORKSPACE_MANAGED_RUNNER:-${SCRIPT_DIR}/run-workspace-managed-tests.sh}"
 MERGE_SCRIPT="${OPENSHELL_E2E_REPORT_MERGER:-${SCRIPT_DIR}/merge-e2e-odh-reports.py}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 TIER="${1:-}"
 if [[ -z "${TIER}" || $# -ne 1 ]]; then
-	echo "Usage: $0 <smoke|tier1|tier2|tier3|odh|full|python>" >&2
+	echo "Usage: $0 <smoke|tier1|tier2|tier3|python>" >&2
 	exit 2
 fi
 
+html_report="${results_dir}/e2e-odh-${TIER}.html"
+if [[ "${TIER}" =~ ^[[:alnum:]_-]+$ ]]; then
+	rm -f "${html_report}"
+fi
 plan_json="$("${PYTHON_BIN}" "${PLAN_RESOLVER}" "${TIER}" "${TIERS_FILE}")"
 phase_lines="$(printf '%s' "${plan_json}" | "${PYTHON_BIN}" -c 'import json,sys; print(chr(10).join(p["name"]+"|"+p["mode"]+"|"+",".join(p["runners"]) for p in json.load(sys.stdin)["phases"]))')"
 phase_count=0
@@ -260,16 +271,13 @@ active_mode=""
 child_pid=""
 kata_runtime_class="${KATA_CONTAINERS_RUNTIME_CLASS:-}"
 kata_label_restore=""
-results_dir="${OPENSHELL_E2E_RESULTS_DIR:-${ROOT}/results}"
-mkdir -p "${results_dir}"
-results_dir="$(cd "${results_dir}" && pwd)"
-export OPENSHELL_E2E_RESULTS_DIR="${results_dir}"
 report_files=()
 runner_report_path() {
 	local phase="$1" runner="$2"
 	case "${runner}" in
 		nextest) printf '%s/e2e-odh-%s-%s.xml\n' "${results_dir}" "${TIER}" "${phase}" ;;
 		python) printf '%s/e2e-odh-%s-%s-python.xml\n' "${results_dir}" "${TIER}" "${phase}" ;;
+		workspace-managed) printf '%s/e2e-odh-%s-%s-workspace-managed.xml\n' "${results_dir}" "${TIER}" "${phase}" ;;
 		*)
 			echo "ERROR: unknown runner ${runner} for ${TIER}/${phase}" >&2
 			return 1
@@ -288,10 +296,6 @@ for phase_line in ${phase_lines}; do
 		[[ "${runner}" != nextest ]] || rm -f "${report_path%.xml}.html"
 	done
 done
-merged_report="${results_dir}/e2e-odh-${TIER}-xunit.xml"
-html_report="${results_dir}/e2e-odh-${TIER}.html"
-rm -f "${merged_report}" "${html_report}"
-
 managed_namespace_selector='openshell.ai/managed-by=openshell,openshell.ai/gateway-id=openshell'
 snapshot_managed_namespaces() {
 	local snapshot_file="$1"
@@ -518,8 +522,7 @@ for phase_line in ${phase_lines}; do
 		fi
 		if [[ "${phase_test_status}" == 0 ]]; then
 			# The runners come from the tier plan in execution order: the
-			# nextest selection writes the phase report, and the python
-			# runner shares the phase's deployment and appends its own
+			# Each runner shares the phase deployment and writes its own
 			# report (the merge skips missing reports, so include it even
 			# on failure to surface what ran).
 			IFS=',' read -r -a phase_runners <<< "${runners}"
@@ -539,7 +542,10 @@ for phase_line in ${phase_lines}; do
 					python)
 						run_child "${SCRIPT_DIR}/run-python-e2e.sh" "${report_path}" || phase_test_status=$?
 						;;
-						*)
+					workspace-managed)
+						run_child "${WORKSPACE_MANAGED_TEST_SCRIPT}" "${report_path}" || phase_test_status=$?
+						;;
+					*)
 						echo "ERROR: unknown runner ${runner} for ${TIER}/${phase}" >&2
 						phase_test_status=1
 						;;
@@ -577,21 +583,11 @@ for phase_line in ${phase_lines}; do
 	if [[ "${teardown_failed}" == 1 ]]; then break; fi
 done
 
-report_available=0
-for report_path in "${report_files[@]}"; do
-	if [[ -f "${report_path}" ]]; then
-		report_available=1
-		break
-	fi
-done
-
-if [[ "${report_available}" == 1 ]]; then
-	run_child "${PYTHON_BIN}" "${MERGE_SCRIPT}" "${TIER}" "${report_files[@]}" || {
-		merge_status=$?
-		echo "ERROR: failed to merge ODH phase reports" >&2
-		[[ "${status}" != 0 ]] || status="${merge_status}"
-	}
-fi
+run_child "${PYTHON_BIN}" "${MERGE_SCRIPT}" "${TIER}" "${report_files[@]}" || {
+	merge_status=$?
+	echo "ERROR: failed to merge ODH phase reports" >&2
+	[[ "${status}" != 0 ]] || status="${merge_status}"
+}
 if [[ -f "${merged_report}" ]]; then
 	if command -v xsltproc >/dev/null 2>&1; then
 		xsltproc --stringparam title "e2e-odh-${TIER}" "${ROOT}/scripts/junit-to-html.xsl" "${merged_report}" > "${html_report}" || echo "WARNING: failed to render HTML report" >&2
