@@ -19,6 +19,7 @@ use crate::accept_errors::{
     RESOURCE_ERROR_BACKOFF, ResourceBackoffLogger, is_peer_reset, is_pending_network_error,
     is_transient_resource_error,
 };
+use crate::linux::process_mediation_error::{ProcessMediationError, report_mediation_error};
 use crate::linux::seccomp_notify::{Notification, NotificationListener};
 use crate::linux::socket_registry::{
     InetFamily, InetKind, SocketIdentity, SocketMetadata, SocketRegistry, SocketState,
@@ -68,7 +69,7 @@ impl Drop for PendingDnsSlot {
 
 fn acquire_pending_dns_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingDnsSlot> {
     active
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             (current < DNS_WORKER_CAPACITY).then_some(current + 1)
         })
         .map(|_| PendingDnsSlot(Arc::clone(active)))
@@ -77,7 +78,7 @@ fn acquire_pending_dns_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingDnsS
 
 fn acquire_pending_open_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingOpenSlot> {
     active
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             (current < OPEN_QUEUE_CAPACITY).then_some(current + 1)
         })
         .map(|_| PendingOpenSlot(Arc::clone(active)))
@@ -701,26 +702,29 @@ fn dispatch_notification(
         return queues.provider_files.handle_open(&listener, notification);
     }
     if matches!(syscall, libc::SYS_kill | libc::SYS_rt_sigqueueinfo) {
-        return crate::linux::process_signal::mediate_process_signal(
+        let result = crate::linux::process_signal::mediate_process_signal(
             &listener,
             notification,
             std::process::id(),
             &queues.workload_frozen,
         );
+        return answer_process_call(&listener, notification, result);
     }
     if matches!(
         syscall,
         libc::SYS_tkill | libc::SYS_tgkill | libc::SYS_rt_tgsigqueueinfo
     ) {
-        return crate::linux::process_signal::mediate_thread_signal(
+        let result = crate::linux::process_signal::mediate_thread_signal(
             &listener,
             notification,
             std::process::id(),
             &queues.workload_frozen,
         );
+        return answer_process_call(&listener, notification, result);
     }
     if crate::linux::process_sched::is_mediated(syscall) {
-        return crate::linux::process_sched::mediate_process_sched(&listener, notification);
+        let result = crate::linux::process_sched::mediate_process_sched(&listener, notification);
+        return answer_process_call(&listener, notification, result);
     }
     if syscall == libc::SYS_socket {
         return create_socket(
@@ -756,6 +760,24 @@ fn dispatch_notification(
         return listener.respond_continue(notification.id);
     }
     Err(io::Error::from_raw_os_error(libc::EPERM))
+}
+
+/// Answer a refused signal or scheduling call, then report it.
+///
+/// The workload gets its errno first so the `/proc` reads and the event do not
+/// delay it or any other pending notification.
+fn answer_process_call(
+    listener: &NotificationListener,
+    notification: Notification,
+    result: Result<(), ProcessMediationError>,
+) -> io::Result<()> {
+    if let Err(error) = result {
+        let errno = raw_to_errno(error.raw_os_error());
+        let respond = listener.respond_errno(notification.id, errno);
+        report_mediation_error(notification, &error);
+        return respond;
+    }
+    Ok(())
 }
 
 /// Options the workload may never set, decided from scalar syscall arguments
@@ -1893,7 +1915,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn error_to_errno(error: &io::Error) -> i32 {
-    error.raw_os_error().unwrap_or(libc::EACCES).max(1)
+    raw_to_errno(error.raw_os_error())
+}
+
+fn raw_to_errno(raw: Option<i32>) -> i32 {
+    raw.unwrap_or(libc::EACCES).max(1)
 }
 
 #[cfg(test)]
@@ -1904,6 +1930,24 @@ fn error_to_errno(error: &io::Error) -> i32 {
 mod tests {
     use super::*;
     use crate::linux::socket_confinement;
+
+    fn run_listener_test_in_subprocess(name: &str) -> bool {
+        const CHILD: &str = "OPENSHELL_LISTENER_LIFETIME_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return false;
+        }
+        // Parallel tests fork and can inherit these sockets, even with CLOEXEC.
+        // Create them only after exec so no unrelated child can retain an alias.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("network_broker::tests::{name}"))
+            .arg("--nocapture")
+            .env(CHILD, name)
+            .status()
+            .expect("run isolated listener lifetime test");
+        assert!(status.success(), "isolated listener lifetime test failed");
+        true
+    }
 
     fn assert_listener_closed(address: SocketAddr, inode: u64) {
         let table = if address.is_ipv4() {
@@ -1931,6 +1975,11 @@ mod tests {
 
     #[test]
     fn listening_socket_lives_only_as_long_as_workload_aliases() {
+        if run_listener_test_in_subprocess(
+            "listening_socket_lives_only_as_long_as_workload_aliases",
+        ) {
+            return;
+        }
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let address: SocketAddr = address.parse().unwrap();
             let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
@@ -1978,6 +2027,11 @@ mod tests {
 
     #[test]
     fn implicit_listen_releases_source_and_failed_listen_retains_it() {
+        if run_listener_test_in_subprocess(
+            "implicit_listen_releases_source_and_failed_listen_retains_it",
+        ) {
+            return;
+        }
         let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
         let broker = NetworkBroker::start_for_test(listener).unwrap();
         let (address, inode, udp) = launcher
@@ -2335,21 +2389,36 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn closed_workload_socket_reports_bad_descriptor() {
+        const CHILD: &str = "OPENSHELL_CLOSED_WORKLOAD_SOCKET_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            let fd = socket.as_raw_fd();
+            drop(socket);
+            // SAFETY: listen on a closed descriptor is a valid error probe.
+            assert_eq!(unsafe { libc::listen(fd, 1) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+            return;
+        }
+
         let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
         let _broker = NetworkBroker::start_for_test(listener).unwrap();
-        let error = launcher
-            .execute(|| {
-                let socket =
-                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                        .unwrap();
-                let fd = socket.as_raw_fd();
-                drop(socket);
-                // SAFETY: listen on a closed descriptor is a valid error probe.
-                assert_eq!(unsafe { libc::listen(fd, 1) }, -1);
-                io::Error::last_os_error().raw_os_error()
+        let executable = std::env::current_exe().unwrap();
+        // The launcher shares the broker's and other tests' descriptor table.
+        // Probe in a child so their opens cannot reuse the closed socket's FD.
+        let mut child = launcher
+            .execute(move || {
+                std::process::Command::new(executable)
+                    .arg("--exact")
+                    .arg("network_broker::tests::closed_workload_socket_reports_bad_descriptor")
+                    .arg("--nocapture")
+                    .arg("--test-threads=1")
+                    .env(CHILD, "1")
+                    .spawn()
             })
+            .unwrap()
             .unwrap();
-        assert_eq!(error, Some(libc::EBADF));
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

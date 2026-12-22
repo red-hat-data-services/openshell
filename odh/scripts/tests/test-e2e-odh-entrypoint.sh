@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# A deployment failure before the Python runner must not leave an old Python
-# report to be picked up as raw evidence by a later invocation.
+# A deployment failure before the Python runner must replace stale reports
+# with a JUnit failure that Jenkins can publish.
 
 set -euo pipefail
 
@@ -23,7 +23,7 @@ cleanup() {
 trap cleanup EXIT
 RESULTS_DIR="${WORKDIR}/results"
 STALE_PYTHON_REPORT="${RESULTS_DIR}/e2e-odh-python-shared-python.xml"
-MERGED_REPORT="${RESULTS_DIR}/e2e-odh-python-xunit.xml"
+MERGED_REPORT="${RESULTS_DIR}/agent-ops_xunit.xml"
 KUBECONFIG_FILE="${WORKDIR}/kubeconfig"
 DEPLOY_SCRIPT="${WORKDIR}/fail-deploy.sh"
 LOG_FILE="${WORKDIR}/entrypoint.log"
@@ -39,11 +39,16 @@ mkdir -p "${BIN_DIR}"
 printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN_DIR}/oc"
 chmod +x "${BIN_DIR}/oc"
 
-PYTHON_TEST_BIN="${PYTHON_BIN:-${ROOT}/.venv/bin/python}"
-if [[ ! -x "${PYTHON_TEST_BIN}" ]]; then
-	PYTHON_TEST_BIN="$(command -v python3)"
+# Resolve the interpreter the way the runner does (OPENSHELL_E2E_PYTHON,
+# then UV_PROJECT_ENVIRONMENT, then the project .venv), so a provisioned
+# environment is exercised here instead of silently skipping to system
+# python3, which cannot import the SDK.
+source "${SCRIPT_DIR}/../python-e2e-common.sh"
+if ! PYTHON_TEST_BIN="$(resolve_python_test_bin "${ROOT}")"; then
+	echo "SKIP: no Python E2E test interpreter available" >&2
+	exit 0
 fi
-if ! PYTHONPATH="${ROOT}/python:${ROOT}/odh/scripts" "${PYTHON_TEST_BIN}" -c 'import pytest, tomllib, openshell, pytest_odh_gates' >/dev/null 2>&1; then
+if ! PYTHONPATH="${ROOT}/odh/scripts" "${PYTHON_TEST_BIN}" -c 'import pytest, tomllib, openshell, pytest_odh_gates' >/dev/null 2>&1; then
 	echo "SKIP: no Python E2E test interpreter available (PYTHON_BIN=${PYTHON_TEST_BIN})" >&2
 	exit 0
 fi
@@ -63,8 +68,18 @@ fi
 	echo "FAIL: stale Python report survived a deployment failure" >&2
 	exit 1
 }
-[[ ! -e "${MERGED_REPORT}" ]] || {
-	echo "FAIL: stale merged report survived a deployment failure" >&2
+"${PYTHON_TEST_BIN}" - "${MERGED_REPORT}" <<'PY' || {
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+suite = root.find("testsuite")
+assert root.tag == "testsuites" and suite is not None
+assert suite.get("name") == "agent-ops"
+assert suite.get("tests") == suite.get("failures") == "1"
+assert suite.find("testcase/failure") is not None
+PY
+	echo "FAIL: deployment failure did not replace the stale merged report" >&2
 	exit 1
 }
 grep -q 'deployment/preflight failed for python/shared' "${LOG_FILE}" || {
@@ -78,7 +93,7 @@ if grep -q 'could not list managed-workspace namespaces' "${LOG_FILE}"; then
 	exit 1
 fi
 if grep -q 'failed to merge ODH phase reports' "${LOG_FILE}"; then
-	echo "FAIL: deployment failure was obscured by an empty-report merge failure" >&2
+	echo "FAIL: deployment failure was obscured by a report merge failure" >&2
 	cat "${LOG_FILE}" >&2
 	exit 1
 fi
@@ -226,12 +241,12 @@ chmod +x "${FAKE_SUCCESS_PYTHON}"
 rm -f "${RELATIVE_REPORT}"
 echo "runner preserves deploy mode and resolves relative reports"
 
-# Tier 2 executes shared nextest, shared Python, then managed nextest. The
-# merger must receive the reports in that same order rather than grouping them
-# by runner type.
+# Tier 2 executes shared nextest, shared Python, then both managed-mode Rust
+# suites. The merger must receive reports in execution order.
 ORDERED_RESULTS_DIR="${WORKDIR}/ordered-results"
 ORDERED_DEPLOY="${WORKDIR}/successful-deploy.sh"
 ORDERED_PHASE_RUNNER="${WORKDIR}/phase-runner.sh"
+ORDERED_WORKSPACE_RUNNER="${WORKDIR}/workspace-managed-runner.sh"
 ORDERED_MERGER="${WORKDIR}/capture-merge.py"
 ORDERED_ARGS="${WORKDIR}/merge-args"
 ORDERED_OPENSHELL="${WORKDIR}/openshell"
@@ -244,6 +259,11 @@ cat > "${ORDERED_PHASE_RUNNER}" <<'SH'
 set -euo pipefail
 printf '<testsuite name="nextest" tests="1"><testcase name="passes"/></testsuite>\n' > "$3"
 SH
+cat > "${ORDERED_WORKSPACE_RUNNER}" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '<testsuite name="workspace-managed" tests="1"><testcase name="passes"/></testsuite>\n' > "$1"
+SH
 cat > "${ORDERED_OPENSHELL}" <<'SH'
 #!/usr/bin/env bash
 exit 0
@@ -255,11 +275,12 @@ from pathlib import Path
 
 Path(os.environ["ORDERED_ARGS"]).write_text("\n".join(sys.argv[2:]) + "\n")
 PY
-chmod +x "${ORDERED_DEPLOY}" "${ORDERED_PHASE_RUNNER}" "${ORDERED_OPENSHELL}"
+chmod +x "${ORDERED_DEPLOY}" "${ORDERED_PHASE_RUNNER}" "${ORDERED_WORKSPACE_RUNNER}" "${ORDERED_OPENSHELL}"
 KUBECONFIG="${KUBECONFIG_FILE}" \
 	OPENSHELL_E2E_RESULTS_DIR="${ORDERED_RESULTS_DIR}" \
 	OPENSHELL_E2E_DEPLOY_SCRIPT="${ORDERED_DEPLOY}" \
 	OPENSHELL_E2E_PHASE_RUNNER="${ORDERED_PHASE_RUNNER}" \
+	OPENSHELL_E2E_WORKSPACE_MANAGED_RUNNER="${ORDERED_WORKSPACE_RUNNER}" \
 	OPENSHELL_E2E_REPORT_MERGER="${ORDERED_MERGER}" \
 	OPENSHELL_E2E_PYTHON="${FAKE_SUCCESS_PYTHON}" \
 	OPENSHELL_BIN="${ORDERED_OPENSHELL}" \
@@ -269,7 +290,8 @@ KUBECONFIG="${KUBECONFIG_FILE}" \
 	"${ENTRYPOINT}" tier2 > "${WORKDIR}/ordered.log" 2>&1
 expected_order="${ORDERED_RESULTS_DIR}/e2e-odh-tier2-shared.xml
 ${ORDERED_RESULTS_DIR}/e2e-odh-tier2-shared-python.xml
-${ORDERED_RESULTS_DIR}/e2e-odh-tier2-managed.xml"
+${ORDERED_RESULTS_DIR}/e2e-odh-tier2-managed.xml
+${ORDERED_RESULTS_DIR}/e2e-odh-tier2-managed-workspace-managed.xml"
 [[ "$(cat "${ORDERED_ARGS}")" == "${expected_order}" ]] || {
 	echo "FAIL: merger report order did not match Tier 2 execution order" >&2
 	cat "${ORDERED_ARGS}" >&2
