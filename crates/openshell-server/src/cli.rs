@@ -228,8 +228,9 @@ struct RunArgs {
     )]
     compute_driver: Option<String>,
 
-    /// Path to a Unix domain socket served by a remote compute driver
-    /// implementing `compute_driver.proto`.
+    /// Path to a Unix domain socket, or on Windows a local named pipe
+    /// (`\\.\pipe\NAME`), served by a remote compute driver implementing
+    /// `compute_driver.proto`.
     ///
     /// When set, the socket is associated with the driver name supplied by
     /// `--compute-driver` or `OPENSHELL_COMPUTE_DRIVER` and replaces normal
@@ -351,6 +352,11 @@ struct RunArgs {
     )]
     server_sans: Vec<String>,
 
+    /// Authenticate sandbox application requests using configured gateway auth.
+    /// TLS-enabled loopback service URLs use HTTPS when enabled.
+    #[arg(long, env = "OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH", default_value_t = false, action = ArgAction::Set)]
+    enable_gateway_service_auth: bool,
+
     /// Hostname format for exposed sandbox services: `readable` (default)
     /// keeps `<workspace>--<sandbox>[--<service>]` hostnames; `hashed` mints
     /// opaque one-label hostnames discriminated by the gateway installation
@@ -380,10 +386,9 @@ struct RunArgs {
     )]
     enable_websocket_tunnel: bool,
 
-    /// Activate stopped-sandbox configuration updates only after retiring every incompatible gateway
-    /// and settling its outstanding driver operations. See HA upgrade guidance.
-    #[arg(long, env = "OPENSHELL_ENABLE_SANDBOX_UPDATES", default_value_t = false, action = ArgAction::Set)]
-    enable_sandbox_updates: bool,
+    /// Deprecated and ignored. Sandbox updates no longer require an opt-in.
+    #[arg(long = "enable-sandbox-updates", env = "OPENSHELL_ENABLE_SANDBOX_UPDATES", default_value_t = false, action = ArgAction::Set)]
+    _enable_sandbox_updates: bool,
 
     /// Activate workspace secrets only after every gateway that can serve traffic supports
     /// them. See the workspace secrets activation guidance.
@@ -393,6 +398,10 @@ struct RunArgs {
     /// Allow `RevealSecret` to return workspace secret values to mTLS operators.
     #[arg(long, env = "OPENSHELL_ENABLE_SECRET_REVEAL", default_value_t = false, action = ArgAction::Set)]
     enable_secret_reveal: bool,
+
+    /// Allow `SetSecretRefreshUse` to change workspace secret token endpoints for mTLS operators.
+    #[arg(long, env = "OPENSHELL_ENABLE_SECRET_ENDPOINT_UPDATES", default_value_t = false, action = ArgAction::Set)]
+    enable_secret_endpoint_updates: bool,
 }
 
 pub fn command() -> Command {
@@ -604,6 +613,11 @@ fn assemble_server_config(
             "operator authentication requires TLS and --tls-client-ca"
         ));
     }
+    if discovery_auth_enabled(file) && (args.disable_tls || !has_client_ca) {
+        return Err(miette::miette!(
+            "discovery authentication requires TLS and a client CA"
+        ));
+    }
     if mtls_auth_enabled && args.disable_tls {
         return Err(miette::miette!(
             "mTLS user authentication requires TLS. Remove --disable-tls or disable --enable-mtls-auth."
@@ -678,6 +692,7 @@ fn assemble_server_config(
     }
     config.mtls_auth.enabled = mtls_auth_enabled;
     config.mtls_auth.operator_enabled = args.enable_operator_auth;
+    config.mtls_auth.discovery_enabled = discovery_auth_enabled(file);
 
     // Listener addresses for the health and metrics endpoints. The file may
     // pin a different interface than the main listener (e.g. health on
@@ -759,16 +774,21 @@ fn assemble_server_config(
         .with_server_sans(args.server_sans.clone())
         .with_service_hostname_format(args.service_hostname_format.unwrap_or_default())
         .with_service_routing(args.enable_gateway_service_routing)
+        .with_service_auth(args.enable_gateway_service_auth)
         .with_loopback_service_http(args.enable_loopback_service_http)
         .with_websocket_tunnel(args.enable_websocket_tunnel);
+    config.service_routing.service_auth_login_origins = file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.service_auth_login_origins.clone())
+        .unwrap_or_default();
     config
         .service_routing
         .validate(&config.name)
         .map_err(|error| miette::miette!("invalid service routing configuration: {error}"))?;
 
-    config.enable_sandbox_updates = args.enable_sandbox_updates;
     config.workspace_secrets.enabled = args.enable_workspace_secrets;
     config.workspace_secrets.reveal_enabled = args.enable_secret_reveal;
+    config.workspace_secrets.endpoint_updates_enabled = args.enable_secret_endpoint_updates;
 
     config.supervisor_app_listener = file
         .as_ref()
@@ -949,9 +969,15 @@ fn unauthenticated_users_allowed(file: Option<&ConfigFile>) -> bool {
         .is_some_and(|auth| auth.allow_unauthenticated_users)
 }
 
+fn discovery_auth_enabled(file: Option<&ConfigFile>) -> bool {
+    file.and_then(|file| file.openshell.gateway.mtls_auth.as_ref())
+        .is_some_and(|auth| auth.discovery_enabled.unwrap_or(false))
+}
+
 /// Reject an implicit development gateway before starting any listeners or services.
 fn validate_user_auth(config: &openshell_core::Config) -> Result<()> {
     if !config.auth.allow_unauthenticated_users
+        && !config.mtls_auth.discovery_enabled
         && !config.mtls_auth.enabled
         && !config.mtls_auth.operator_enabled
         && config.oidc.is_none()
@@ -968,6 +994,14 @@ fn validate_user_auth(config: &openshell_core::Config) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn warn_deprecated_sandbox_update_setting(file: Option<&ConfigFile>) {
+    if file.is_some_and(|file| file.openshell.gateway.enable_sandbox_updates == Some(false)) {
+        warn!(
+            "[openshell.gateway] enable_sandbox_updates = false is deprecated and ignored; this setting no longer disables sandbox updates."
+        );
+    }
 }
 
 async fn run_from_args(
@@ -1020,16 +1054,17 @@ async fn run_from_args(
         },
         _ => (None, None),
     };
-    let (tracing_handle, driver_otlp_error) = crate::tracing_setup::install(
-        &EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level))
-            .to_string(),
-        &tracing_log_bus,
-        ocsf_log.as_ref(),
-        otlp_export.as_ref(),
-        compute_driver_tracing,
-        gateway_resource,
-    );
+    let (tracing_handle, driver_otlp_error) =
+        crate::tracing_setup::install(crate::tracing_setup::TracingConfig {
+            filter_directives: &EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level))
+                .to_string(),
+            tracing_log_bus: &tracing_log_bus,
+            ocsf_log: ocsf_log.as_ref(),
+            otlp: otlp_export.as_ref(),
+            driver: compute_driver_tracing,
+            gateway: gateway_resource,
+        });
 
     if !prepared.config_sources.is_empty() {
         info!(
@@ -1040,6 +1075,7 @@ async fn run_from_args(
     if prepared.legacy_compute_driver_env_seen {
         warn!("OPENSHELL_DRIVERS is deprecated; migrate to OPENSHELL_COMPUTE_DRIVER");
     }
+    warn_deprecated_sandbox_update_setting(prepared.config_file.as_ref());
     for field in prepared
         .config_file
         .iter()
@@ -1106,6 +1142,11 @@ async fn run_from_args(
             "mTLS operator authentication enabled (OU=operator grants gateway-wide administration)"
         );
     }
+    if prepared.config.mtls_auth.discovery_enabled {
+        info!(
+            "mTLS discovery authentication enabled (OU=discovery permits read-only discovery across all workspaces)"
+        );
+    }
     if has_oidc {
         info!("OIDC authentication enabled");
     }
@@ -1152,6 +1193,21 @@ async fn run_from_args(
 
     if prepared.config.service_routing.enabled {
         info!("Gateway-based service routing enabled");
+        if prepared.config.service_routing.enable_gateway_service_auth {
+            info!("Gateway-mediated service authentication enabled");
+            if prepared
+                .config
+                .service_routing
+                .service_auth_login_origins
+                .is_empty()
+            {
+                info!(
+                    "Browser service login disabled: service_auth_login_origins is empty (configure through gateway TOML or Helm gatewayConfig)"
+                );
+            }
+        } else {
+            info!("Gateway-mediated service authentication disabled");
+        }
     }
 
     info!(bind = %prepared.config.bind_address, "Starting OpenShell server");
@@ -1506,6 +1562,11 @@ fn validate_preflight_semantics(
 
     let has_client_ca = args.tls_client_ca.is_some();
     let mtls_auth_enabled = resolve_mtls_auth_enabled(args, matches, Some(file));
+    if discovery_auth_enabled(Some(file)) && (args.disable_tls || !has_client_ca) {
+        return Err(miette::miette!(
+            "discovery authentication requires TLS and a client CA"
+        ));
+    }
     if args.disable_tls && has_client_ca {
         return Err(miette::miette!(
             "--disable-tls and --tls-client-ca are mutually exclusive"
@@ -1896,6 +1957,11 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.enable_gateway_service_routing = enabled;
     }
+    if let Some(enabled) = file.enable_gateway_service_auth
+        && arg_defaulted(matches, "enable_gateway_service_auth")
+    {
+        args.enable_gateway_service_auth = enabled;
+    }
     if let Some(enabled) = file.enable_loopback_service_http
         && arg_defaulted(matches, "enable_loopback_service_http")
     {
@@ -1905,11 +1971,6 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "enable_websocket_tunnel")
     {
         args.enable_websocket_tunnel = enabled;
-    }
-    if let Some(enabled) = file.enable_sandbox_updates
-        && arg_defaulted(matches, "enable_sandbox_updates")
-    {
-        args.enable_sandbox_updates = enabled;
     }
     if let Some(enabled) = file.enable_workspace_secrets
         && arg_defaulted(matches, "enable_workspace_secrets")
@@ -1921,10 +1982,16 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.enable_secret_reveal = enabled;
     }
+    if let Some(enabled) = file.enable_secret_endpoint_updates
+        && arg_defaulted(matches, "enable_secret_endpoint_updates")
+    {
+        args.enable_secret_endpoint_updates = enabled;
+    }
     if let Some(mtls_auth) = &file.mtls_auth
+        && let Some(enabled) = mtls_auth.user_auth_override()
         && arg_defaulted(matches, "enable_mtls_auth")
     {
-        args.enable_mtls_auth = mtls_auth.enabled;
+        args.enable_mtls_auth = enabled;
     }
     if let Some(mtls_auth) = &file.mtls_auth
         && arg_defaulted(matches, "enable_operator_auth")
@@ -2103,6 +2170,7 @@ fn resolve_mtls_auth_enabled(
 ) -> bool {
     let file_configured = file
         .and_then(|f| f.openshell.gateway.mtls_auth.as_ref())
+        .and_then(config_file::MtlsAuthFileConfig::user_auth_override)
         .is_some();
     if file_configured || !arg_defaulted(matches, "enable_mtls_auth") {
         return args.enable_mtls_auth;
@@ -3712,37 +3780,60 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_update_activation_defaults_off_and_file_requires_explicit_opt_in() {
-        Environment::new().remove("OPENSHELL_ENABLE_SANDBOX_UPDATES").run(|| {
-            let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
-            assert!(!args.enable_sandbox_updates);
-            assert!(!openshell_core::Config::new(None).enable_sandbox_updates);
-            let file = config_file_from_toml("[openshell]\nversion = 2\n[openshell.gateway]\nenable_sandbox_updates = true\n");
-            merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
-            assert!(args.enable_sandbox_updates);
-        });
+    fn legacy_sandbox_update_flag_and_env_are_accepted() {
+        for (value, expected) in [("false", false), ("true", true)] {
+            Environment::new()
+                .remove("OPENSHELL_ENABLE_SANDBOX_UPDATES")
+                .run(|| {
+                    let (_, matches) =
+                        parse_with_args(&["openshell-gateway", "--enable-sandbox-updates", value]);
+                    assert_eq!(
+                        matches.get_one::<bool>("_enable_sandbox_updates"),
+                        Some(&expected)
+                    );
+                });
+            Environment::new()
+                .set("OPENSHELL_ENABLE_SANDBOX_UPDATES", value)
+                .run(|| {
+                    let (_, matches) = parse_with_args(&["openshell-gateway"]);
+                    assert_eq!(
+                        matches.get_one::<bool>("_enable_sandbox_updates"),
+                        Some(&expected)
+                    );
+                });
+        }
     }
 
     #[test]
-    fn explicit_cli_or_environment_disable_overrides_file_activation() {
-        let file = config_file_from_toml(
-            "[openshell]\nversion = 2\n[openshell.gateway]\nenable_sandbox_updates = true\n",
-        );
-        Environment::new()
-            .remove("OPENSHELL_ENABLE_SANDBOX_UPDATES")
-            .run(|| {
-                let (mut args, matches) =
-                    parse_with_args(&["openshell-gateway", "--enable-sandbox-updates", "false"]);
-                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
-                assert!(!args.enable_sandbox_updates);
+    fn only_explicit_false_in_toml_warns_about_legacy_sandbox_updates() {
+        for (line, setting) in [
+            ("", None),
+            ("enable_sandbox_updates = true", Some(true)),
+            ("enable_sandbox_updates = false", Some(false)),
+        ] {
+            let file = config_file_from_toml(&format!(
+                "[openshell]\nversion = 2\n[openshell.gateway]\n{line}\n"
+            ));
+            assert_eq!(file.openshell.gateway.enable_sandbox_updates, setting);
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                super::warn_deprecated_sandbox_update_setting(None);
+                super::warn_deprecated_sandbox_update_setting(Some(&file));
             });
-        Environment::new()
-            .set("OPENSHELL_ENABLE_SANDBOX_UPDATES", "false")
-            .run(|| {
-                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
-                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
-                assert!(!args.enable_sandbox_updates);
-            });
+            let output = std::fs::read_to_string(log.path()).unwrap();
+            if setting == Some(false) {
+                assert_eq!(output.lines().count(), 1);
+                assert!(output.contains("WARN"));
+                assert!(output.contains("[openshell.gateway] enable_sandbox_updates = false is deprecated and ignored; this setting no longer disables sandbox updates."));
+            } else {
+                assert!(output.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -4854,6 +4945,173 @@ enabled = false
     }
 
     #[test]
+    fn discovery_configuration_preserves_automatic_user_mtls_and_explicit_overrides() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_MTLS_AUTH")
+            .remove("OPENSHELL_OIDC_ISSUER")
+            .run(|| {
+                for (fields, user_override) in [
+                    ("discovery_enabled = true", None),
+                    ("discovery_enabled = false", None),
+                    ("discovery_enabled = true\nenabled = false", Some(false)),
+                    ("discovery_enabled = true\nenabled = true", Some(true)),
+                    ("discovery_enabled = false\nenabled = false", Some(false)),
+                    ("discovery_enabled = false\nenabled = true", Some(true)),
+                    // Existing tables keep their previous user-auth semantics.
+                    ("", Some(false)),
+                    ("operator_enabled = true", Some(false)),
+                ] {
+                    let file = config_file_from_toml(&format!(
+                        "[openshell.gateway.mtls_auth]\n{fields}\n"
+                    ));
+                    for oidc in [false, true] {
+                        let mut cli_values =
+                            vec!["openshell-gateway", "--tls-client-ca", "/tls/ca.pem"];
+                        if oidc {
+                            cli_values.extend(["--oidc-issuer", "https://issuer.example.com"]);
+                        }
+                        let (mut args, matches) = parse_with_args(&cli_values);
+                        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                        assert_eq!(
+                            super::resolve_mtls_auth_enabled(&args, &matches, Some(&file)),
+                            user_override.unwrap_or(!oidc),
+                            "fields={fields:?}, oidc={oidc}",
+                        );
+                    }
+                }
+            });
+    }
+
+    #[test]
+    fn discovery_configuration_preserves_environment_and_cli_user_auth_precedence() {
+        for env_enabled in [false, true] {
+            Environment::new()
+                .set("OPENSHELL_ENABLE_MTLS_AUTH", env_enabled.to_string())
+                .set("OPENSHELL_OIDC_ISSUER", "https://issuer.example.com")
+                .run(|| {
+                    let file = config_file_from_toml(&format!(
+                        "[openshell.gateway.mtls_auth]\ndiscovery_enabled = true\nenabled = {}\n",
+                        !env_enabled
+                    ));
+                    for cli_enabled in [None, Some(false), Some(true)] {
+                        let mut cli_values =
+                            vec!["openshell-gateway", "--tls-client-ca", "/tls/ca.pem"];
+                        if let Some(enabled) = cli_enabled {
+                            cli_values.extend([
+                                "--enable-mtls-auth",
+                                if enabled { "true" } else { "false" },
+                            ]);
+                        }
+                        let (mut args, matches) = parse_with_args(&cli_values);
+                        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                        assert_eq!(
+                            super::resolve_mtls_auth_enabled(&args, &matches, Some(&file)),
+                            cli_enabled.unwrap_or(env_enabled),
+                        );
+                        assert!(super::discovery_auth_enabled(Some(&file)));
+                    }
+                });
+        }
+    }
+
+    #[test]
+    fn discovery_configuration_uses_the_effective_oidc_environment_default() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_MTLS_AUTH")
+            .set("OPENSHELL_OIDC_ISSUER", "https://issuer.example.com")
+            .run(|| {
+                // This is the discovery-only table rendered by Helm, including
+                // after a configuration-file serialization round trip.
+                let file = config_file_from_toml(
+                    "[openshell.gateway.mtls_auth]\ndiscovery_enabled = true\n",
+                );
+                let file: ConfigFile = toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
+                let (mut args, matches) =
+                    parse_with_args(&["openshell-gateway", "--tls-client-ca", "/tls/ca.pem"]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!super::resolve_mtls_auth_enabled(
+                    &args,
+                    &matches,
+                    Some(&file)
+                ));
+                assert!(super::discovery_auth_enabled(Some(&file)));
+            });
+    }
+
+    #[test]
+    fn browser_service_login_origins_load_from_gateway_configuration() {
+        Environment::new().run(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gateway.toml");
+            std::fs::write(
+                &path,
+                r#"
+[openshell]
+version = 2
+[openshell.gateway]
+service_auth_login_origins = ["https://gateway.example.com:8443"]
+"#,
+            )
+            .unwrap();
+            let (mut args, matches) = parse_with_args(&[
+                "openshell-gateway",
+                "--config",
+                path.to_str().unwrap(),
+                "--db-url",
+                "sqlite::memory:",
+                "--compute-driver",
+                "podman",
+                "--disable-tls",
+            ]);
+            let prepared = super::prepare_server_config(&mut args, &matches).unwrap();
+            assert_eq!(
+                prepared.config.service_routing.service_auth_login_origins,
+                ["https://gateway.example.com:8443"]
+            );
+        });
+    }
+
+    #[test]
+    fn service_auth_is_opt_in_with_explicit_cli_environment_and_file_precedence() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH")
+            .run(|| {
+                let file = toml::from_str::<ConfigFile>(
+                    "[openshell.gateway]\nenable_gateway_service_auth = true\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                assert!(!args.enable_gateway_service_auth);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(args.enable_gateway_service_auth);
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-auth",
+                    "false",
+                ]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_auth);
+            });
+        Environment::new()
+            .set("OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH", "false")
+            .run(|| {
+                let file = toml::from_str::<ConfigFile>(
+                    "[openshell.gateway]\nenable_gateway_service_auth = true\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_auth);
+                let (args, _) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-auth",
+                    "true",
+                ]);
+                assert!(args.enable_gateway_service_auth);
+            });
+    }
+
+    #[test]
     fn operator_auth_is_opt_in_and_file_flag_precedence_is_explicit() {
         Environment::new()
             .remove("OPENSHELL_ENABLE_OPERATOR_AUTH")
@@ -4870,6 +5128,43 @@ enabled = false
                     parse_with_args(&["openshell-gateway", "--enable-operator-auth", "false"]);
                 merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
                 assert!(!args.enable_operator_auth);
+            });
+    }
+
+    #[test]
+    fn discovery_auth_is_opt_in_and_preflight_requires_tls_and_client_ca() {
+        let config_home = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_CONFIG_HOME", config_home.path().to_str().unwrap())
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                assert!(!super::discovery_auth_enabled(None));
+                let registry = test_registry("shared");
+                let path = config_home.path().join("discovery.toml");
+                for (enabled, tls, ca, expected) in [
+                    (false, false, false, true),
+                    (true, false, false, false),
+                    (true, true, false, false),
+                    (true, true, true, true),
+                ] {
+                    let tls_fields = if ca { "client_ca_path = '/tls/ca.pem'\n" } else { "" };
+                    let tls_table = if tls {
+                        format!("[openshell.gateway.tls]\ncert_path = '/tls/server.pem'\nkey_path = '/tls/key.pem'\n{tls_fields}")
+                    } else { String::new() };
+                    std::fs::write(&path, format!(
+                        "[openshell]\nversion = 2\n[openshell.gateway]\ncompute_driver = 'shared'\ndisable_tls = {}\n[openshell.gateway.mtls_auth]\nenabled = false\ndiscovery_enabled = {enabled}\n{tls_table}", !tls
+                    )).unwrap();
+                    let (run, matches) = parse_with_args(&["openshell-gateway"]);
+                    let result = super::run_config_preflight_with_drivers(
+                        super::ConfigPreflightArgs { path: Some(path.clone()), ..Default::default() },
+                        run, &matches, &registry,
+                    );
+                    assert_eq!(result.is_ok(), expected, "enabled={enabled}, tls={tls}, ca={ca}: {result:?}");
+                }
+                let file = config_file_from_toml("[openshell.gateway.mtls_auth]\ndiscovery_enabled = true\n");
+                assert!(super::discovery_auth_enabled(Some(&file)));
+                assert!(!file.openshell.gateway.mtls_auth.unwrap().operator_enabled);
             });
     }
 
