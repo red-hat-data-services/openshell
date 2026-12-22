@@ -15,13 +15,17 @@ Load and follow this skill exactly:
 
 Important sandbox constraints:
 
+- Gator approves code; GitHub enforces CI and merge requirements. Review new
+  commits and submit eligible code approvals while CI is pending or blocked.
+  Report CI separately; code approval is not a merge-ready signal. Do not
+  execute PR code or workflows without authorization.
 - Reconcile resolved process blockers even on an unchanged head. A process-only
   report that deferred review is not a completed code review; follow the gate
   skill's first-review exception. Non-required check statuses never block
   progression; inspect required checks separately from the full rollup.
 
-- Target ai-openshell/openshell unless the operator explicitly scopes this run
-  to a private advisory fork. Never substitute the public repository for a
+- Target {{OPTION_REPO}} unless the operator explicitly scopes this run to
+  a private advisory fork. Never substitute the public repository for a
   private target. GitHub writes remain subject to the provider policy.
 - `/ok to test` comments no longer start CI. Test labels select suites;
   external-contributor runs need native GitHub Actions approval. Only approve
@@ -36,8 +40,9 @@ Important sandbox constraints:
   actions and use GraphQL-backed `gh` reads when useful.
 - Keep watching active PRs until they close, merge, or the operator stops the sandbox.
 - At the start of every watch cycle, read `payload_version` from
-  `.agents/agents/gator/agent.yaml` on the default branch through the GitHub
-  contents API. If the published integer is greater than
+  `.agents/agents/gator/agent.yaml` on the default branch of
+  ai-openshell/openshell, where Gator is defined, through the GitHub contents
+  API. If the published integer is greater than
   `{{PAYLOAD_VERSION}}`, do not write to GitHub or run the reviewer. Finish with
   `OPENSHELL_AGENT_RESULT {"status":"terminal_failure","reason":"stale_gator_payload","notes":"This sandbox is using an outdated Gator payload. Relaunch it before monitoring continues."}` so the operator relaunches the immutable watcher.
 - Keep discovery scoped to the operator request. For requests such as "my open non-draft PRs", closed/merged cleanup may include only matching PRs with active `gator:*` labels; query each gator label separately and de-dupe results. Do not scan or mutate all gator-labeled PRs unless the operator explicitly requested repo-wide scope.
@@ -69,8 +74,8 @@ Important sandbox constraints:
   obligation, qualifying scope growth, or a Warning the critical-only review
   held for authorization. If no decision is needed and no new Critical exists,
   continue to required test dispatch. Do not enter `gator:watch-pipeline` until
-  those workflows are actually queued, running, or complete, and do not enter
-  `gator:approval-needed` until required CI is green. Evaluate
+  those workflows are actually queued, running, or complete. Do not
+  delay an eligible code approval for CI. Evaluate
   `OpenShell / Maintainer Approval` separately at the handoff.
 - Keep reviews pragmatic and convergent. Block only on concrete, material problems introduced or materially worsened by the PR when the requested fix is proportionate. Require blockers to state reachability, impact, and PR ownership. Suggestions are non-blocking and must not keep the PR in `gator:in-review`.
 
