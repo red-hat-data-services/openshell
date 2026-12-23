@@ -718,13 +718,13 @@ arches:
     name: setup
     evr: 2.13.7-10.el9
     sourcerpm: setup-2.13.7-10.el9.src.rpm
-  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/aarch64/baseos/os/Packages/s/shadow-utils-4.9-17.el9.aarch64.rpm
+  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/aarch64/baseos/os/Packages/s/shadow-utils-4.9-17.el9_9.1.aarch64.rpm
     repoid: ubi-9-baseos-rpms
-    size: 1250325
-    checksum: sha256:1e2060d80d65bf1dbd3db195b10cad4dca823fbb01b55ef14ce389919ef13676
+    size: 1251718
+    checksum: sha256:85a6326bb1158b41dd4c7382dcd59aba658eca9cc7d544791810dd651ae41ffd
     name: shadow-utils
-    evr: 2:4.9-17.el9
-    sourcerpm: shadow-utils-4.9-17.el9.src.rpm
+    evr: 2:4.9-17.el9_9.1
+    sourcerpm: shadow-utils-4.9-17.el9_9.1.src.rpm
   - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/aarch64/baseos/os/Packages/s/sqlite-libs-3.34.1-13.el9_9.aarch64.rpm
     repoid: ubi-9-baseos-rpms
     size: 661514
@@ -732,13 +732,13 @@ arches:
     name: sqlite-libs
     evr: 3.34.1-13.el9_9
     sourcerpm: sqlite-3.34.1-13.el9_9.src.rpm
-  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/aarch64/baseos/os/Packages/s/systemd-libs-252-79.el9_9.1.aarch64.rpm
+  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/aarch64/baseos/os/Packages/s/systemd-libs-252-79.el9_9.4.aarch64.rpm
     repoid: ubi-9-baseos-rpms
-    size: 630510
-    checksum: sha256:885f7c5c0d724b93f5f6e0646135e45de1b7ded1845497061112fe3d8e75adc6
+    size: 631347
+    checksum: sha256:f4f77c1077d3e9266db47216862da95cb468de9d91c549058404197d6c11845d
     name: systemd-libs
-    evr: 252-79.el9_9.1
-    sourcerpm: systemd-252-79.el9_9.1.src.rpm
+    evr: 252-79.el9_9.4
+    sourcerpm: systemd-252-79.el9_9.4.src.rpm
   - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/aarch64/baseos/os/Packages/t/tar-1.34-13.el9_8.aarch64.rpm
     repoid: ubi-9-baseos-rpms
     size: 909271
@@ -1499,13 +1499,13 @@ arches:
     name: setup
     evr: 2.13.7-10.el9
     sourcerpm: setup-2.13.7-10.el9.src.rpm
-  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/baseos/os/Packages/s/shadow-utils-4.9-17.el9.x86_64.rpm
+  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/baseos/os/Packages/s/shadow-utils-4.9-17.el9_9.1.x86_64.rpm
     repoid: ubi-9-baseos-rpms
-    size: 1257492
-    checksum: sha256:20d9b56db16127b6513e89b74bad7e0da401d01d0b86327d1b1dce51cbd003f4
+    size: 1255940
+    checksum: sha256:70985920650edca3af71a85c5f03a623a13e8c98adc0e42bf3962d6ccc188968
     name: shadow-utils
-    evr: 2:4.9-17.el9
-    sourcerpm: shadow-utils-4.9-17.el9.src.rpm
+    evr: 2:4.9-17.el9_9.1
+    sourcerpm: shadow-utils-4.9-17.el9_9.1.src.rpm
   - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/baseos/os/Packages/s/sqlite-libs-3.34.1-13.el9_9.x86_64.rpm
     repoid: ubi-9-baseos-rpms
     size: 666679
