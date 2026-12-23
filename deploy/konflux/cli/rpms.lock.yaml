@@ -1324,13 +1324,13 @@ arches:
     name: shadow-utils
     evr: 2:4.9-17.el9_9.1
     sourcerpm: shadow-utils-4.9-17.el9_9.1.src.rpm
-  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/baseos/os/Packages/s/systemd-libs-252-79.el9_9.1.x86_64.rpm
+  - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/baseos/os/Packages/s/systemd-libs-252-79.el9_9.4.x86_64.rpm
     repoid: ubi-9-for-x86_64-baseos-rpms
-    size: 663424
-    checksum: sha256:f10bd3bbb1280cef3830d0b341e12a61de15e2a8d53444e3d19af714f631ccfe
+    size: 664127
+    checksum: sha256:67fa6e044faa715b8f05215bd9a47b267d5df593102c1f666790db4bceb1417d
     name: systemd-libs
-    evr: 252-79.el9_9.1
-    sourcerpm: systemd-252-79.el9_9.1.src.rpm
+    evr: 252-79.el9_9.4
+    sourcerpm: systemd-252-79.el9_9.4.src.rpm
   - url: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/baseos/os/Packages/t/tzdata-2026f-1.el9_9.noarch.rpm
     repoid: ubi-9-for-x86_64-baseos-rpms
     size: 937173
