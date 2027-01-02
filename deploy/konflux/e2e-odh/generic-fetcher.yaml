@@ -31,10 +31,10 @@ artifacts:
     filename: helm-v4.3.2-linux-arm64.tar.gz
 
   - download_url: 
-      https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
-    checksum: "sha256:d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
-    filename: cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+      https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-x86_64-unknown-linux-gnu.tar.gz
+    checksum: "sha256:57a03a92e0777006803c182d1008645f63970ee1a6ccba205f06ae9971d3ded3"
+    filename: cargo-nextest-0.9.155-x86_64-unknown-linux-gnu.tar.gz
   - download_url: 
-      https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-gnu.tar.gz
-    checksum: "sha256:ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07"
-    filename: cargo-nextest-0.9.152-aarch64-unknown-linux-gnu.tar.gz
+      https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-aarch64-unknown-linux-gnu.tar.gz
+    checksum: "sha256:5465383920850ab756b0f60e7fabac597413be404d0dc06eb1019553d8f579e5"
+    filename: cargo-nextest-0.9.155-aarch64-unknown-linux-gnu.tar.gz
